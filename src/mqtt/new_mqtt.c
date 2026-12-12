@@ -21,6 +21,46 @@
 #include <lwip/dns.h>
 #endif
 
+// retention RAM progress marker, defined in main file
+extern void SetRetramValue(uint32_t v1);
+/*
+ MQTT marker map (value left in retention RAM = last place that was reached).
+ Most of these run in the one-second main thread, called from MQTT_RunEverySecondUpdate (main marker 103).
+ Markers 32xxx, 35xxx, 36xxx are in functions that other threads can call too (scripts, HTTP), so those may come from another thread.
+
+   30001  MQTT_RunEverySecondUpdate entry
+   30002  WiFi connected, before taking g_mutex
+   30003  g_mutex taken
+   30004  base topic dirty: before MQTT_InitCallbacks
+   30005  before LOCK_TCPIP_CORE / mqtt_client_is_connected   (stuck here = waiting for the lwIP core lock)
+   30006  after mqtt_client_is_connected
+   30007  forced reconnect: before MQTT_disconnect
+   30008  disconnected, about to (re)connect
+   30009  core lock taken, before mqtt_client_new
+   30010  core lock taken, after mqtt_disconnect
+   30012  before MQTT_do_connect
+   30013  after MQTT_do_connect
+   30020  connected branch
+   30021  g_mutex released
+   30022  before pending tasmota tele
+   30023  after pending tasmota tele
+   30024  OTA: mqtt disconnect
+   30025  periodic tasmota tele counters
+   30026  before queued / full publish checks
+   30027  before full-state publish loop
+   31000 + g_publishItemIndex  full-state publish: item about to be published (see PUBLISHITEM_ enum, negative = special items)
+   30028  after full-state publish loop
+   30029  periodic self state broadcast countdown
+
+   33001-33011  MQTT_do_connect: 33002/33003 dns, 33004 free old TLS config, 33005/33006 cert file read,
+                33007/33008 altcp_tls_create_config_client, 33009 before / 33010 after lwIP core lock for mqtt_client_connect, 33011 connect returned
+   32001-32006  MQTT_PublishTopicToClient: 32001 before mutex, 32002 mutex taken, 32003 core lock taken (is_connected),
+                32004 before malloc, 32005 core lock taken (mqtt_publish), 32006 mqtt_publish returned
+   34001/34002  chip temperature sprintf "%.2f" (before / after)
+   35001-35004  tasmota tele JSON: 35001/35002 SENSOR before / after, 35003/35004 STATE before / after
+   36001/36002  MQTT_PublishMain_StringFloat sprintf "%f" (before / after)
+   36003        MQTT_ChannelPublish sprintf "%f"
+*/
 #define BUILD_AND_VERSION_FOR_MQTT "Open" PLATFORM_MCU_NAME " " USER_SW_VER " " __DATE__ " " __TIME__ 
 
 #if MQTT_USE_TLS
@@ -909,6 +949,7 @@ static OBK_Publish_Result MQTT_PublishTopicToClient(mqtt_client_t* client, const
 	if (client == 0)
 		return OBK_PUBLISH_WAS_DISCONNECTED;
 
+	SetRetramValue(32001);
 	if (flags & OBK_PUBLISH_FLAG_MUTEX_SILENT)
 	{
 		if (MQTT_Mutex_Take(100) == 0)
@@ -923,6 +964,7 @@ static OBK_Publish_Result MQTT_PublishTopicToClient(mqtt_client_t* client, const
 			return OBK_PUBLISH_MUTEX_FAIL;
 		}
 	}
+	SetRetramValue(32002);
 	if (flags & OBK_PUBLISH_FLAG_RETAIN)
 	{
 		retain = 1;
@@ -943,6 +985,7 @@ static OBK_Publish_Result MQTT_PublishTopicToClient(mqtt_client_t* client, const
 
 
 	LOCK_TCPIP_CORE();
+	SetRetramValue(32003);
 	int res = mqtt_client_is_connected(client);
 	UNLOCK_TCPIP_CORE();
 
@@ -955,6 +998,7 @@ static OBK_Publish_Result MQTT_PublishTopicToClient(mqtt_client_t* client, const
 
 	g_timeSinceLastMQTTPublish = 0;
 
+	SetRetramValue(32004);
 	pub_topic = (char*)os_malloc(strlen(sTopic) + 1 + strlen(sChannel) + 5 + 1); //5 for /get
 	if ((pub_topic != NULL) && (sVal != NULL))
 	{
@@ -977,7 +1021,9 @@ static OBK_Publish_Result MQTT_PublishTopicToClient(mqtt_client_t* client, const
 
 
 		LOCK_TCPIP_CORE();
+		SetRetramValue(32005);
 		err = mqtt_publish(client, pub_topic, sVal, strlen(sVal), qos, retain, mqtt_pub_request_cb, 0);
+		SetRetramValue(32006);
 		UNLOCK_TCPIP_CORE();
 		os_free(pub_topic);
 
@@ -1266,6 +1312,7 @@ static int MQTT_do_connect(mqtt_client_t* client)
 	char will_topic[CGF_MQTT_CLIENT_ID_SIZE + 16];
 	bool mqtt_use_tls, mqtt_verify_tls_cert;
 
+	SetRetramValue(33001);
 	if (client == 0) {
 		// mqtt_client_new() can fail under memory pressure;
 		// mqtt_client_connect(NULL,...) would crash with a NULL dereference
@@ -1350,7 +1397,9 @@ static int MQTT_do_connect(mqtt_client_t* client)
 #ifdef PLATFORM_XR809
 		res = dns_gethostbyname(mqtt_host, &mqtt_ip_resolved, dnsFound, NULL);
 #else
-	    res = dns_gethostbyname_addrtype(mqtt_host, &mqtt_ip_resolved, dnsFound, NULL, LWIP_DNS_ADDRTYPE_IPV4);
+	    SetRetramValue(33002);
+		    res = dns_gethostbyname_addrtype(mqtt_host, &mqtt_ip_resolved, dnsFound, NULL, LWIP_DNS_ADDRTYPE_IPV4);
+		    SetRetramValue(33003);
 #endif
 		if (ERR_OK == res)
 		{
@@ -1380,6 +1429,7 @@ static int MQTT_do_connect(mqtt_client_t* client)
 #if MQTT_USE_TLS
 		/* Free old configuration */
 		if (mqtt_client_info.tls_config) {
+			SetRetramValue(33004);
 			altcp_tls_free_config(mqtt_client_info.tls_config);
 			altcp_tls_free_entropy();
 			mqtt_client_info.tls_config = NULL;
@@ -1391,7 +1441,9 @@ static int MQTT_do_connect(mqtt_client_t* client)
 			if (mqtt_verify_tls_cert) {
 				if (strlen(CFG_GetMQTTCertFile()) > 0) {
 					addLogAdv(LOG_INFO, LOG_FEATURE_MQTT, "Load certificate %s", CFG_GetMQTTCertFile());
+					SetRetramValue(33005);
 					ca = LFS_ReadFile(CFG_GetMQTTCertFile());
+					SetRetramValue(33006);
 					if (ca) {
 						ca_len = strlen((char*)ca)+1;
 					}
@@ -1400,7 +1452,9 @@ static int MQTT_do_connect(mqtt_client_t* client)
 			else {
 				addLogAdv(LOG_INFO, LOG_FEATURE_MQTT, "Verify certificate disabled");
 			}
+			SetRetramValue(33007);
 			mqtt_client_info.tls_config = altcp_tls_create_config_client(ca, ca_len);
+			SetRetramValue(33008);
 			if (ca) {
 				free(ca);
 				ca = NULL;
@@ -1433,17 +1487,20 @@ static int MQTT_do_connect(mqtt_client_t* client)
 
 #endif /* ELSE WINDOWS*/
 
+		SetRetramValue(33009);
 		/* Initiate client and connect to server, if this fails immediately an error code is returned
 		  otherwise mqtt_connection_cb will be called with connection result after attempting
 		  to establish a connection with the server.
 		  For now MQTT version 3.1.1 is always used */
 
 		LOCK_TCPIP_CORE();
+		SetRetramValue(33010);
 		res = mqtt_client_connect(mqtt_client,
 			&mqtt_ip, mqtt_port,
 			mqtt_connection_cb, LWIP_CONST_CAST(void*, &mqtt_client_info),
 			&mqtt_client_info);
 		UNLOCK_TCPIP_CORE();
+		SetRetramValue(33011);
 		mqtt_connect_result = res;
 		if (res != ERR_OK)
 		{
@@ -1495,7 +1552,9 @@ OBK_Publish_Result MQTT_PublishMain_StringFloat(const char* sChannel, float f, i
 		f = 0;
 	}
 
+	SetRetramValue(36001);
 	sprintf(valueStr, "%f", f);
+	SetRetramValue(36002);
 	// fix decimal places
 	if (maxDecimalPlaces >= 0) {
 		stripDecimalPlaces(valueStr, maxDecimalPlaces);
@@ -1525,6 +1584,7 @@ OBK_Publish_Result MQTT_ChannelPublish(int channel, int flags)
 		float dVal = CHANNEL_GetFinalValue(channel);
 		// Float value
 		addLogAdv(LOG_INFO, LOG_FEATURE_MQTT, "Channel has changed! Publishing %f to channel %i", dVal, channel);
+		SetRetramValue(36003);
 		sprintf(valueStr, "%f", dVal);
 	}
 	else {
@@ -2162,7 +2222,9 @@ OBK_Publish_Result MQTT_DoItemPublish(int idx)
 
 #ifndef NO_CHIP_TEMPERATURE
 	case PUBLISHITEM_SELF_TEMP:
+		SetRetramValue(34001);
 		sprintf(dataStr, "%.2f", getInternalTemperature());
+		SetRetramValue(34002);
 		return MQTT_DoItemPublishString("temp", dataStr);
 #endif
 
@@ -2225,7 +2287,9 @@ void MQTT_BroadcastTasmotaTeleSENSOR() {
 	}
 #endif
 	if (bHasAnySensor) {
+		SetRetramValue(35001);
 		MQTT_ProcessCommandReplyJSON("SENSOR", "", COMMAND_FLAG_SOURCE_TELESENDER);
+		SetRetramValue(35002);
 	}
 #endif
 }
@@ -2234,12 +2298,15 @@ void MQTT_BroadcastTasmotaTeleSTATE() {
 	if (CFG_HasFlag(OBK_FLAG_DO_TASMOTA_TELE_PUBLISHES) == false) {
 		return;
 	}
+	SetRetramValue(35003);
 	MQTT_ProcessCommandReplyJSON("STATE", "", COMMAND_FLAG_SOURCE_TELESENDER);
+	SetRetramValue(35004);
 #endif
 }
 // called from user timer.
 int MQTT_RunEverySecondUpdate()
 {
+	SetRetramValue(30001);
 	if (!mqtt_initialised)
 		return 0;
 
@@ -2255,17 +2322,21 @@ int MQTT_RunEverySecondUpdate()
 		return 0;
 	}
 
+	SetRetramValue(30002);
 	// take mutex for connect and disconnect operations
 	if (MQTT_Mutex_Take(100) == 0)
 	{
 		return 0;
 	}
+	SetRetramValue(30003);
 	if (g_mqtt_bBaseTopicDirty) {
 		addLogAdv(LOG_INFO, LOG_FEATURE_MQTT, "MQTT base topic is dirty, will reinit callbacks and reconnect");
+		SetRetramValue(30004);
 		MQTT_InitCallbacks();
 		mqtt_reconnect = 5;
 	}
 
+	SetRetramValue(30005);
 	// reconnect if went into MQTT library ERR_MEM forever loop
 	if (g_memoryErrorsThisSession >= 5)
 	{
@@ -2280,6 +2351,7 @@ int MQTT_RunEverySecondUpdate()
 		res = mqtt_client_is_connected(mqtt_client);
 		UNLOCK_TCPIP_CORE();
 	}
+	SetRetramValue(30006);
 	// if asked to reconnect (e.g. change of topic(s))
 	if (mqtt_reconnect > 0)
 	{
@@ -2291,6 +2363,7 @@ int MQTT_RunEverySecondUpdate()
 			if (mqtt_client && res)
 			{
 				addLogAdv(LOG_INFO, LOG_FEATURE_MQTT, "MQTT will now do a forced reconnect");
+					SetRetramValue(30007);
 				MQTT_disconnect(mqtt_client);
 				mqtt_loopsWithDisconnected = LOOPS_WITH_DISCONNECTED - 2;
 			}
@@ -2303,11 +2376,12 @@ int MQTT_RunEverySecondUpdate()
 		if (OTA_GetProgress() == -1)
 		{
 			mqtt_loopsWithDisconnected++;
-			if (mqtt_loopsWithDisconnected > LOOPS_WITH_DISCONNECTED)
+			if (mqtt_loopsWithDisconnected > LOOPS_WITH_DISCONNECTED && (SetRetramValue(30008), 1))
 			{
 				if (mqtt_client == 0)
 				{
 					LOCK_TCPIP_CORE();
+					SetRetramValue(30009);
 					mqtt_client = mqtt_client_new();
 					UNLOCK_TCPIP_CORE();
 					if (mqtt_client == 0)
@@ -2322,17 +2396,20 @@ int MQTT_RunEverySecondUpdate()
 				{
 					LOCK_TCPIP_CORE();
 					mqtt_disconnect(mqtt_client);
+SetRetramValue(30010);
 #if defined(MQTT_CLIENT_CLEANUP)
 					mqtt_client_cleanup(mqtt_client);
 #endif
 					UNLOCK_TCPIP_CORE();
 				}
+				SetRetramValue(30012);
 				if (MQTT_do_connect(mqtt_client) == ERR_RTE) {
 					// silently allow retry next frame
 				}
 				else {
 					mqtt_loopsWithDisconnected = 0;
 				}
+				SetRetramValue(30013);
 				mqtt_connect_events++;
 			}
 		}
@@ -2340,7 +2417,8 @@ int MQTT_RunEverySecondUpdate()
 		return 0;
 	}
 	else {
-		// things to do in our threads on connection accepted.
+		SetRetramValue(30020);
+			// things to do in our threads on connection accepted.
 		if (g_just_connected){
 			g_just_connected = 0;
 			// publish all values on state
@@ -2354,18 +2432,22 @@ int MQTT_RunEverySecondUpdate()
 		}
 
 		MQTT_Mutex_Free();
+		SetRetramValue(30021);
 		// below mutex is not required any more
 
 		// it is connected publish TELE
+		SetRetramValue(30022);
 		if (g_wantTasmotaTeleSend) {
 			MQTT_BroadcastTasmotaTeleSTATE();
 			MQTT_BroadcastTasmotaTeleSENSOR();
 			g_wantTasmotaTeleSend = 0;
 		}
+		SetRetramValue(30023);
 		g_timeSinceLastMQTTPublish++;
 		if (OTA_GetProgress() != -1)
 		{
 			addLogAdv(LOG_INFO, LOG_FEATURE_MQTT, "OTA started MQTT will be closed");
+			SetRetramValue(30024);
 			LOCK_TCPIP_CORE();
 			mqtt_disconnect(mqtt_client);
 			UNLOCK_TCPIP_CORE();
@@ -2373,6 +2455,7 @@ int MQTT_RunEverySecondUpdate()
 		}
 
 		if (CFG_HasFlag(OBK_FLAG_DO_TASMOTA_TELE_PUBLISHES)) {
+			SetRetramValue(30025);
 			static int g_mqtt_tasmotaTeleCounter_sensor = 0;
 			g_mqtt_tasmotaTeleCounter_sensor++;
 			if (g_mqtt_tasmotaTeleCounter_sensor >= g_teleSensor_interval) {
@@ -2392,6 +2475,7 @@ int MQTT_RunEverySecondUpdate()
 		// The item indexes start at negative values for special items
 		// and then covers Channel indexes up to CHANNEL_MAX
 		//Handle only queued items. Don't need to do this separately if entire state is being published.
+		SetRetramValue(30026);
 		if ((g_MqttPublishItemsQueued > 0) && !g_bPublishAllStatesNow)
 		{
 			PublishQueuedItems();
@@ -2405,8 +2489,11 @@ int MQTT_RunEverySecondUpdate()
 				OBK_Publish_Result publishRes;
 				int g_sent_thisFrame = 0;
 
+				SetRetramValue(30027);
 				while (g_publishItemIndex < CHANNEL_MAX)
 				{
+					// 31000 + item index, see PUBLISHITEM_ enum
+					SetRetramValue(31000 + g_publishItemIndex);
 					publishRes = MQTT_DoItemPublish(g_publishItemIndex);
 					if (publishRes != OBK_PUBLISH_WAS_NOT_REQUIRED)
 					{
@@ -2437,6 +2524,7 @@ int MQTT_RunEverySecondUpdate()
 					g_publishItemIndex++;
 				}
 
+				SetRetramValue(30028);
 				if (g_publishItemIndex >= CHANNEL_MAX)
 				{
 					// done
@@ -2449,7 +2537,8 @@ int MQTT_RunEverySecondUpdate()
 			if (CFG_HasFlag(OBK_FLAG_MQTT_BROADCASTSELFSTATEPERMINUTE))
 			{
 				// this is called every second
-				g_secondsBeforeNextFullBroadcast--;
+				SetRetramValue(30029);
+					g_secondsBeforeNextFullBroadcast--;
 				if (g_secondsBeforeNextFullBroadcast <= 0)
 				{
 					g_secondsBeforeNextFullBroadcast = g_intervalBetweenMQTTBroadcasts;
