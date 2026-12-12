@@ -1,4 +1,3 @@
-
 #include "../obk_config.h"
 
 #if ENABLE_MQTT 
@@ -1022,7 +1021,18 @@ static OBK_Publish_Result MQTT_PublishTopicToClient(mqtt_client_t* client, const
 
 		LOCK_TCPIP_CORE();
 		SetRetramValue(32005);
-		err = mqtt_publish(client, pub_topic, sVal, strlen(sVal), qos, retain, mqtt_pub_request_cb, 0);
+		// Check the connection state again in THIS lock section. The first check (above) was in
+		// a different lock section, and since then we have malloc'ed and logged, so the tcpip thread
+		// could have closed the connection in the meantime (WiFi drop, RST, timeout).
+		// lwIP's mqtt_publish does not check for that, it would use a NULL connection.
+		if (mqtt_client_is_connected(client))
+		{
+			err = mqtt_publish(client, pub_topic, sVal, strlen(sVal), qos, retain, mqtt_pub_request_cb, 0);
+		}
+		else
+		{
+			err = ERR_CONN;
+		}
 		SetRetramValue(32006);
 		UNLOCK_TCPIP_CORE();
 		os_free(pub_topic);
