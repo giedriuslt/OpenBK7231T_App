@@ -140,6 +140,7 @@ if exist "%SDK_DIR%\customer_app\bl602_sharedApp\build_out\bl602_sharedApp.bin" 
     copy /y "%SDK_DIR%\customer_app\bl602_sharedApp\build_out\bl602_sharedApp.bin" "output\%APP_VERSION%\OpenBL602_%APP_VERSION%.bin" >nul
     copy /y "%SDK_DIR%\customer_app\bl602_sharedApp\build_out\ota\dts40M_pt2M_boot2release_ef4015\FW_OTA.bin" "output\%APP_VERSION%\OpenBL602_%APP_VERSION%_OTA.bin" >nul
     copy /y "%SDK_DIR%\customer_app\bl602_sharedApp\build_out\ota\dts40M_pt2M_boot2release_ef4015\FW_OTA.bin.xz" "output\%APP_VERSION%\OpenBL602_%APP_VERSION%_OTA.bin.xz" >nul 2>nul
+    copy /y "%SDK_DIR%\customer_app\bl602_sharedApp\build_out\ota\dts40M_pt2M_boot2release_ef4015\FW_OTA.bin.xz.ota" "output\%APP_VERSION%\OpenBL602_%APP_VERSION%_OTA.bin.xz.ota" >nul 2>nul
     
     set BUILD_RESULT=0
 )

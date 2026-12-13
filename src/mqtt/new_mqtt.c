@@ -107,6 +107,15 @@ struct altcp_tls_config {
 extern void MQTT_TriggerRead();
 #endif
 
+#if PLATFORM_BL602 && !PLATFORM_BL_NEW && !LWIP_TCPIP_CORE_LOCKING
+// The BL602 SDK has no lwIP core lock (LWIP_TCPIP_CORE_LOCKING 0), so without this
+// our mqtt_* calls would race with the tcpip thread. See hal_tcpip_lock_bl602.h.
+#include "../hal/bl602/hal_tcpip_lock_bl602.h"
+#define MQTT_EMULATED_TCPIP_LOCK 1
+#define LOCK_TCPIP_CORE() HAL_TCPIP_Lock()
+#define UNLOCK_TCPIP_CORE() HAL_TCPIP_Unlock()
+#endif
+
 // these won't exist except on Beken?
 #ifndef LOCK_TCPIP_CORE
 #define LOCK_TCPIP_CORE()
@@ -1024,7 +1033,7 @@ static OBK_Publish_Result MQTT_PublishTopicToClient(mqtt_client_t* client, const
 		// Check the connection state again in THIS lock section. The first check (above) was in
 		// a different lock section, and since then we have malloc'ed and logged, so the tcpip thread
 		// could have closed the connection in the meantime (WiFi drop, RST, timeout).
-		// lwIP's mqtt_publish does not check for that, it would use a NULL connection.
+		// (lwIP itself only rejects TCP_DISCONNECTED, this also skips the CONNECTING states.)
 		if (mqtt_client_is_connected(client))
 		{
 			err = mqtt_publish(client, pub_topic, sVal, strlen(sVal), qos, retain, mqtt_pub_request_cb, 0);
@@ -2064,6 +2073,9 @@ void MQTT_init()
 	{
 		g_rx_mutex = xSemaphoreCreateMutex();
 	}
+#if MQTT_EMULATED_TCPIP_LOCK
+	HAL_TCPIP_Lock_Init();
+#endif
 
 	MQTT_InitCallbacks();
 
@@ -2919,4 +2931,4 @@ void mbedtls_dump_conf(mbedtls_ssl_config* conf, mbedtls_ssl_context* ssl) {
 	}
 }
 #endif  //ALTCP_MBEDTLS_DEBUG
-#endif  //MQTT_USE_TLS
+#endif  //MQTT_USE_TLS
